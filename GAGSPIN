@@ -1,0 +1,845 @@
+--[[
+  GAG2 ออโต้ฟาร์ม (UI LinoriaLib) - Fixed & Optimized Version
+]]
+
+repeat task.wait() until game:IsLoaded()
+
+----------------------------------------------------------------
+-- LinoriaLib Initialization
+----------------------------------------------------------------
+local repo = "https://raw.githubusercontent.com/violin-suzutsuki/LinoriaLib/main/"
+
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+Library.AccentColor = Color3.fromRGB(80, 200, 120)
+Library.AccentColorDark = Library:GetDarkerColor(Library.AccentColor)
+
+----------------------------------------------------------------
+-- Services / Networking
+----------------------------------------------------------------
+local Players = game:GetService("Players")
+local CS = game:GetService("CollectionService")
+local RS = game:GetService("ReplicatedStorage")
+local WS = game:GetService("Workspace")
+
+local LP = Players.LocalPlayer
+local Networking = require(RS:WaitForChild("SharedModules"):WaitForChild("Networking"))
+local PlaceSprinkler = Networking.Place.PlaceSprinkler
+local UseWateringCan = Networking.WateringCan.UseWateringCan
+
+----------------------------------------------------------------
+-- State Management
+----------------------------------------------------------------
+local State = {
+	FriendName = "",
+	SprinklerName = nil,
+	WateringCanName = nil,
+
+	DoPlace = true,
+	DoWater = true,
+	DoClear = true,
+	UseFriendFeet = true,
+
+	LoopDelay = 2.0,
+	ActionDelay = 0.55,
+	ClearDebounce = 0.35,
+
+	AutoOn = false,
+	LoopToken = 0,
+	ClearToken = 0,
+	LastClear = 0,
+
+	-- New Custom Position & Fly Settings from 478.txt
+	TargetType = "Friend",       
+	CustomPosition = Vector3.new(0, 0, 0),
+	FlySpeed = 50,               
+	FlyHeight = 5,               
+	PlaceDelay = 0.5,            
+	WaterDelay = 0.5,            
+	WaitAfterMove = 0.3         
+}
+
+local NONE = "(ใดก็ได้ / อันแรกที่เจอ)"
+
+-- Use Linoria's native tables directly to prevent nil indexing errors
+local Toggles = getgenv().Toggles
+local Options = getgenv().Options
+----------------------------------------------------------------
+-- Item Utility Functions
+----------------------------------------------------------------
+local function listFromStock(filterFn)
+	local out = {}
+	local items = RS:FindFirstChild("StockValues")
+	items = items and items:FindFirstChild("GearShop")
+	items = items and items:FindFirstChild("Items")
+	if items then
+		for _, c in ipairs(items:GetChildren()) do
+			if filterFn(c.Name) then
+				table.insert(out, c.Name)
+			end
+		end
+	end
+	table.sort(out)
+	return out
+end
+
+local function listSprinklerOptions()
+	local names = listFromStock(function(n)
+		return string.find(n, "Sprinkler", 1, true) ~= nil
+	end)
+	local seen = {}
+	for _, n in ipairs(names) do
+		seen[n] = true
+	end
+	local function scan(bag)
+		if not bag then return end
+		for _, t in ipairs(bag:GetChildren()) do
+			if t:IsA("Tool") then
+				local a = t:GetAttribute("Sprinkler")
+				if typeof(a) == "string" and not seen[a] then
+					seen[a] = true
+					table.insert(names, a)
+				end
+			end
+		end
+	end
+	scan(LP:FindFirstChild("Backpack"))
+	scan(LP.Character)
+	table.sort(names)
+	table.insert(names, 1, NONE)
+	return names
+end
+
+local function listWateringCanOptions()
+	local names = listFromStock(function(n)
+		return string.find(n, "Watering", 1, true) ~= nil
+	end)
+	local seen = {}
+	for _, n in ipairs(names) do
+		seen[n] = true
+	end
+	local function scan(bag)
+		if not bag then return end
+		for _, t in ipairs(bag:GetChildren()) do
+			if t:IsA("Tool") then
+				local a = t:GetAttribute("WateringCan")
+				if typeof(a) == "string" and not seen[a] then
+					seen[a] = true
+					table.insert(names, a)
+				end
+			end
+		end
+	end
+	scan(LP:FindFirstChild("Backpack"))
+	scan(LP.Character)
+	table.sort(names)
+	table.insert(names, 1, NONE)
+	return names
+end
+
+local function preferredOrNil(name)
+	if not name or name == "" or name == NONE then
+		return nil
+	end
+	return name
+end
+
+----------------------------------------------------------------
+-- Plot & Target Position Logic
+----------------------------------------------------------------
+local function getPlayerByName(name)
+	if not name or name == "" then return nil end
+	local needle = string.lower(name)
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if string.lower(plr.Name) == needle or string.lower(plr.DisplayName) == needle then
+			return plr
+		end
+	end
+	return nil
+end
+
+local function gardens()
+	return WS:FindFirstChild("Gardens")
+end
+
+local function plotIdFromModel(plot)
+	local n = string.match(plot.Name, "^Plot(%d+)$")
+	return n and tonumber(n) or nil
+end
+
+local function findPlotByOwner(name)
+	local g = gardens()
+	if not g or not name or name == "" then return nil, nil end
+	local needle = string.lower(name)
+	for _, plot in ipairs(g:GetChildren()) do
+		local owner = plot:GetAttribute("Owner")
+		if typeof(owner) == "string" and string.lower(owner) == needle then
+			return plot, plotIdFromModel(plot)
+		end
+	end
+	local plr = getPlayerByName(name)
+	if plr then
+		local pid = plr:GetAttribute("PlotId")
+		if typeof(pid) == "number" then
+			return g:FindFirstChild("Plot" .. tostring(pid)), pid
+		end
+		for _, plot in ipairs(g:GetChildren()) do
+			if plot:GetAttribute("Owner") == plr.Name or plot:GetAttribute("OwnerUserId") == plr.UserId then
+				return plot, plotIdFromModel(plot)
+			end
+		end
+	end
+	return nil, nil
+end
+
+local function getFriendStandPosition()
+	local plr = getPlayerByName(State.FriendName)
+	if plr and plr.Character then
+		local root = plr.Character:FindFirstChild("HumanoidRootPart")
+		if root then
+			return root.Position - Vector3.new(0, 2.5, 0)
+		end
+	end
+	return nil
+end
+
+local function resolveActionPosition()
+	if State.UseFriendFeet then
+		local p = getFriendStandPosition()
+		if p then return p end
+	end
+	local plot = findPlotByOwner(State.FriendName)
+	if plot then
+		for _, d in ipairs(plot:GetDescendants()) do
+			if d:IsA("BasePart") and CS:HasTag(d, "PlantArea") then
+				return d.Position
+			end
+		end
+	end
+	return nil
+end
+
+local function getMyRoot()
+	local c = LP.Character
+	return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function teleportToFriend(silent)
+	silent = silent or false
+	if State.FriendName == "" then
+		if not silent then Library:Notify("เลือกเพื่อนก่อน", 3) end
+		return false
+	end
+	local plr = getPlayerByName(State.FriendName)
+	local me = getMyRoot()
+	if plr and plr.Character and me then
+		local root = plr.Character:FindFirstChild("HumanoidRootPart")
+		if root then
+			me.CFrame = root.CFrame + Vector3.new(3, 2, 0)
+			if not silent then Library:Notify("เทเลพอร์ตไป " .. plr.Name, 2) end
+			return true
+		end
+	end
+	local plot, pid = findPlotByOwner(State.FriendName)
+	if plot and me then
+		for _, d in ipairs(plot:GetDescendants()) do
+			if d:IsA("BasePart") and CS:HasTag(d, "PlantArea") then
+				me.CFrame = d.CFrame + Vector3.new(0, 5, 0)
+				if not silent then Library:Notify("เทเลพอร์ตไปแปลง " .. tostring(pid), 2) end
+				return true
+			end
+		end
+	end
+	if not silent then Library:Notify("ไม่พบเพื่อน / ไม่มีตัวละคร", 3) end
+	return false
+end
+
+local function spamTeleportToFriend()
+	for i = 1, 8 do
+		teleportToFriend(true)
+		task.wait(0.05)
+	end
+end
+
+----------------------------------------------------------------
+-- Smooth Flight Mechanics (From 478.txt)
+----------------------------------------------------------------
+local function flyToPosition(targetPos)
+	local char = LP.Character
+	if not char then return false end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if not hrp or not humanoid then return false end
+
+	local wasPlatform = humanoid.PlatformStand
+	humanoid.PlatformStand = true
+	hrp.CanCollide = false
+
+	local startPos = hrp.Position
+	local distance = (targetPos - startPos).Magnitude
+	local speed = State.FlySpeed or 50
+	local duration = math.max(distance / speed, 0.1)
+
+	local t0 = os.clock()
+	while os.clock() - t0 < duration do
+		if not hrp.Parent then break end
+		local a = (os.clock() - t0) / duration
+		a = a * a * (3 - 2 * a)
+		local currentPos = startPos:Lerp(targetPos, a)
+		hrp.CFrame = CFrame.new(currentPos + Vector3.new(0, State.FlyHeight, 0))
+		task.wait()
+	end
+
+	hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, State.FlyHeight, 0))
+	task.wait(0.1)
+	hrp.CFrame = CFrame.new(targetPos)
+
+	hrp.CanCollide = true
+	humanoid.PlatformStand = wasPlatform
+	Library:Notify("บินถึงเป้าหมายแล้ว", 2)
+	return true
+end
+
+local function getTargetPosition()
+	if State.TargetType == "CustomPosition" then
+		return State.CustomPosition
+	else
+		local pos = resolveActionPosition()
+		return pos or State.CustomPosition
+	end
+end
+
+local function moveToTarget()
+	local pos = getTargetPosition()
+	if not pos then
+		Library:Notify("ไม่มีตำแหน่งเป้าหมาย", 3)
+		return false
+	end
+	return flyToPosition(pos)
+end
+
+----------------------------------------------------------------
+-- Farming Logic Execution
+----------------------------------------------------------------
+local function findTool(attr, preferred)
+	local function scan(bag)
+		if not bag then return nil end
+		local any
+		for _, t in ipairs(bag:GetChildren()) do
+			if t:IsA("Tool") and t:GetAttribute(attr) ~= nil then
+				if preferred and t:GetAttribute(attr) == preferred then return t end
+				any = any or t
+			end
+		end
+		return any
+	end
+	local char = LP.Character
+	local eq = char and char:FindFirstChildOfClass("Tool")
+	if eq and eq:GetAttribute(attr) ~= nil then
+		if not preferred or eq:GetAttribute(attr) == preferred then return eq end
+	end
+	return scan(char) or scan(LP:FindFirstChild("Backpack"))
+end
+
+local function equip(tool)
+	if not tool then return false end
+	if tool.Parent == LP.Character then return true end
+	local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+	if hum then
+		pcall(function() hum:EquipTool(tool) end)
+	end
+	return tool.Parent == LP.Character
+end
+
+local function friendPlotId()
+	local _, pid = findPlotByOwner(State.FriendName)
+	if pid then return pid end
+	local plr = getPlayerByName(State.FriendName)
+	if plr then
+		local id = plr:GetAttribute("PlotId")
+		if typeof(id) == "number" then return id end
+	end
+	local mine = LP:GetAttribute("PlotId")
+	if typeof(mine) == "number" then return mine end
+	return nil
+end
+
+local function placeSprinklerAt(pos)
+	local preferred = preferredOrNil(State.SprinklerName)
+	local tool = findTool("Sprinkler", preferred)
+	if not tool then
+		Library:Notify("ไม่มีสปริงเกอร์ (เลือกประเภท / ตรวจสอบเป้)", 3)
+		return false
+	end
+	equip(tool)
+	local name = tool:GetAttribute("Sprinkler")
+	local plotId = friendPlotId()
+	if typeof(name) ~= "string" or not plotId then
+		Library:Notify("วางไม่สำเร็จ: ชื่อ/PlotId", 3)
+		return false
+	end
+	local ok, err = pcall(function()
+		PlaceSprinkler:Fire(pos, name, tool, plotId)
+	end)
+	if not ok then
+		Library:Notify("ข้อผิดพลาดวาง: " .. tostring(err), 3)
+		return false
+	end
+	Library:Notify("วาง " .. name, 2)
+	return true
+end
+
+local function waterAt(pos)
+	local preferred = preferredOrNil(State.WateringCanName)
+	local tool = findTool("WateringCan", preferred)
+	if not tool then
+		Library:Notify("ไม่มีบัวรดน้ำ", 3)
+		return false
+	end
+	equip(tool)
+	local name = tool:GetAttribute("WateringCan")
+	if typeof(name) ~= "string" then
+		Library:Notify("รดน้ำไม่สำเร็จ: ชื่อ", 3)
+		return false
+	end
+	local p = pos - Vector3.new(0, 0.3, 0)
+	local ok, err = pcall(function()
+		UseWateringCan:Fire(p, name, tool)
+	end)
+	if not ok then
+		Library:Notify("ข้อผิดพลาดรดน้ำ: " .. tostring(err), 3)
+		return false
+	end
+	Library:Notify("รดน้ำด้วย " .. name, 2)
+	return true
+end
+
+local function runOnce()
+	if State.TargetType == "Friend" and State.FriendName == "" then
+		Library:Notify("เลือกเพื่อน หรือใช้ Custom Position", 3)
+		return false
+	end
+
+	moveToTarget()
+	task.wait(State.WaitAfterMove or 0.3)
+
+	local pos = getTargetPosition()
+	if not pos then
+		Library:Notify("ไม่มีตำแหน่งเป้าหมาย", 3)
+		return false
+	end
+
+	if State.DoPlace then
+		placeSprinklerAt(pos)
+		task.wait(State.PlaceDelay or State.ActionDelay)
+	end
+
+	if State.DoWater then
+		waterAt(pos)
+		task.wait(State.WaterDelay or State.ActionDelay)
+	end
+
+	return true
+end
+
+----------------------------------------------------------------
+-- HIGHLY OPTIMIZED LAG REDUCER (FPS BOOSTER)
+----------------------------------------------------------------
+local FX_OFF = {
+	ParticleEmitter = true, Trail = true, Beam = true, Smoke = true,
+	Fire = true, Sparkles = true, PointLight = true, SpotLight = true, SurfaceLight = true,
+}
+local fxList = setmetatable({}, { __mode = "k" })
+local HIDE_FOLDERS = { Plants = true, Fruits = true, Trees = true, Decor = true, Debris = true }
+
+local function killFX(v)
+	if FX_OFF[v.ClassName] then
+		pcall(function() v.Enabled = false end)
+		fxList[v] = true
+	end
+end
+
+local function hideInstance(inst)
+	if not inst or not inst.Parent then return 0 end
+	if CS:HasTag(inst, "PlantArea") or string.match(inst.Name, "^Plot%d+$") then return 0 end
+	if LP.Character and inst:IsDescendantOf(LP.Character) then return 0 end
+
+	local n = 0
+	if inst:IsA("BasePart") then
+		pcall(function() inst.LocalTransparencyModifier = 1 inst.CastShadow = false end)
+		n = n + 1
+	elseif inst:IsA("Decal") or inst:IsA("Texture") then
+		pcall(function() inst.Transparency = 1 end)
+		n = n + 1
+	elseif inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+		pcall(function() inst.Enabled = false end)
+		n = n + 1
+	elseif inst:IsA("Model") or inst:IsA("Folder") then
+		for _, d in ipairs(inst:GetDescendants()) do
+			if d:IsA("BasePart") then
+				pcall(function() d.LocalTransparencyModifier = 1 d.CastShadow = false end)
+				n = n + 1
+			elseif d:IsA("Decal") or d:IsA("Texture") then
+				pcall(function() d.Transparency = 1 end)
+				n = n + 1
+			elseif d:IsA("BillboardGui") or d:IsA("SurfaceGui") then
+				pcall(function() d.Enabled = false end)
+			else
+				killFX(d)
+			end
+		end
+	else
+		killFX(inst)
+	end
+	return n
+end
+
+local function isPlantVisualFolderChild(inst)
+	local p = inst.Parent
+	if not p then return false end
+	if HIDE_FOLDERS[p.Name] then return true end
+	local cur = p
+	for _ = 1, 8 do
+		if not cur or cur == WS then break end
+		if HIDE_FOLDERS[cur.Name] then return true end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function myPlotInstance()
+	local id = LP:GetAttribute("PlotId")
+	local g = gardens()
+	if typeof(id) == "number" and g then return g:FindFirstChild("Plot" .. tostring(id)) end
+	if g then
+		for _, plot in ipairs(g:GetChildren()) do
+			if plot:GetAttribute("Owner") == LP.Name then return plot end
+		end
+	end
+	return nil
+end
+
+-- Optimized to only iterate over Gardens instead of the entire Workspace
+local function clearTreesAndFruits(reason)
+	if not State.DoClear and reason ~= "manual" then return 0 end
+	local now = os.clock()
+	if now - State.LastClear < State.ClearDebounce and reason ~= "manual" then return 0 end
+	State.LastClear = now
+
+	local hidden = 0
+	local myPlot = myPlotInstance()
+
+	local g = gardens()
+	if g then
+		for _, plot in ipairs(g:GetChildren()) do
+			if myPlot and plot == myPlot then
+				for _, d in ipairs(plot:GetDescendants()) do killFX(d) end
+			else
+				for folderName in pairs(HIDE_FOLDERS) do
+					local folder = plot:FindFirstChild(folderName)
+					if folder then
+						for _, child in ipairs(folder:GetChildren()) do
+							hidden = hidden + hideInstance(child)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if hidden > 0 or reason == "manual" then
+		Library:Notify(string.format("ซ่อน %d ส่วน (ไม่ทำลาย) [%s]", hidden, tostring(reason)), 2)
+	end
+	return hidden
+end
+
+local function scheduleClear(reason)
+	if not State.DoClear then return end
+	State.ClearToken = State.ClearToken + 1
+	local tok = State.ClearToken
+	task.delay(State.ClearDebounce, function()
+		if tok == State.ClearToken then clearTreesAndFruits(reason) end
+	end)
+end
+
+-- Hook completely scoped down to Gardens folder to completely remove lag spikes
+local function hookBoostFps()
+	local g = gardens()
+	if g then
+		g.DescendantAdded:Connect(function(inst)
+			killFX(inst)
+			if not State.DoClear then return end
+			local myPlot = myPlotInstance()
+			if myPlot and inst:IsDescendantOf(myPlot) then return end
+			if isPlantVisualFolderChild(inst) or (inst:IsA("BasePart") and isPlantVisualFolderChild(inst)) then
+				task.defer(function()
+					if inst.Parent then hideInstance(inst) end
+				end)
+			end
+		end)
+	end
+
+	task.spawn(function()
+		while true do
+			task.wait(3)
+			if State.DoClear then
+				for v in pairs(fxList) do
+					if v.Parent and v.Enabled then
+						pcall(function() v.Enabled = false end)
+					end
+				end
+			end
+		end
+	end)
+
+	Players.PlayerAdded:Connect(function() scheduleClear("join") end)
+end
+
+----------------------------------------------------------------
+-- Automation Thread Control
+----------------------------------------------------------------
+local function stopAuto()
+	-- Guard clause: Prevents infinite looping & Stack Overflow crashes completely
+	if not State.AutoOn then return end 
+	
+	State.AutoOn = false
+	State.LoopToken = State.LoopToken + 1
+	
+	if Toggles.AutoFarm and Toggles.AutoFarm.Value then
+		Toggles.AutoFarm:SetValue(false)
+	end
+	Library:Notify("ปิดออโต้", 2)
+end
+
+local function startAuto()
+	if State.AutoOn then return end
+	if State.TargetType == "Friend" and State.FriendName == "" then
+		Library:Notify("เลือกเพื่อนก่อน", 3)
+		if Toggles.AutoFarm then Toggles.AutoFarm:SetValue(false) end
+		return
+	end
+	
+	State.AutoOn = true
+	State.LoopToken = State.LoopToken + 1
+	local token = State.LoopToken
+	Library:Notify("เปิดออโต้ — เริ่มระบบจำลองการฟาร์ม", 3)
+
+	task.spawn(function()
+		clearTreesAndFruits("start")
+		while State.AutoOn and token == State.LoopToken do
+			runOnce()
+			task.wait(State.LoopDelay)
+		end
+	end)
+end
+
+----------------------------------------------------------------
+-- UI Construction (LinoriaLib)
+----------------------------------------------------------------
+local Window = Library:CreateWindow({
+	Title = "GAG2 ออโต้ · ฟาร์มเพื่อน",
+	Center = true, AutoShow = true, TabPadding = 8, MenuFadeTime = 0.2,
+})
+
+local Tabs = {
+	Main = Window:AddTab("หลัก"),
+	Clear = Window:AddTab("ป้องกันแลก"),
+	["UI Settings"] = Window:AddTab("ตั้งค่า UI"),
+}
+
+-- Left Tab: Targets and Positions
+local TargetBox = Tabs.Main:AddLeftGroupbox("เป้าหมายและตำแหน่ง")
+
+local TargetModeDropdown = TargetBox:AddDropdown("TargetMode", {
+	Values = { "Friend", "Custom Position" },
+	Default = 1, Multi = false, Text = "โหมดเป้าหมาย",
+	Tooltip = "Friend = ใช้ตำแหน่งเพื่อน | Custom = ใช้พิกัดที่บันทึก",
+})
+TargetModeDropdown:OnChanged(function()
+	State.TargetType = TargetModeDropdown.Value
+end)
+
+local FriendPlayerDropdown = TargetBox:AddDropdown("FriendPlayer", {
+	SpecialType = "Player", Text = "เพื่อน",
+	Tooltip = "เลือกเพื่อนเพื่อใช้ตำแหน่งทำงาน",
+})
+FriendPlayerDropdown:OnChanged(function()
+	State.FriendName = FriendPlayerDropdown.Value or ""
+end)
+
+TargetBox:AddButton({
+	Text = "บันทึกตำแหน่งปัจจุบัน",
+	Func = function()
+		local hrp = getMyRoot()
+		if hrp then
+			State.CustomPosition = hrp.Position
+			Library:Notify(string.format("บันทึกตำแหน่ง: %.1f, %.1f, %.1f",
+				State.CustomPosition.X, State.CustomPosition.Y, State.CustomPosition.Z), 2)
+		else
+			Library:Notify("ไม่มีตัวละคร", 3)
+		end
+	end,
+	Tooltip = "บันทึกตำแหน่งพิกัดที่คุณยืนอยู่ปัจจุบัน",
+})
+
+-- Left Tab: Flight Tweaks Group
+local FlyBox = Tabs.Main:AddLeftGroupbox("การบิน")
+
+local FlySpeedSlider = FlyBox:AddSlider("FlySpeed", {
+	Text = "ความเร็วในการบิน", Default = 50, Min = 10, Max = 200, Rounding = 0, Suffix = "หน่วย/วิ",
+})
+FlySpeedSlider:OnChanged(function() State.FlySpeed = FlySpeedSlider.Value end)
+
+local FlyHeightSlider = FlyBox:AddSlider("FlyHeight", {
+	Text = "ความสูงในการบิน", Default = 5, Min = 0, Max = 20, Rounding = 1, Suffix = "หน่วย",
+})
+FlyHeightSlider:OnChanged(function() State.FlyHeight = FlyHeightSlider.Value end)
+
+-- Left Tab: Delays Configuration Group
+local DelayBox = Tabs.Main:AddLeftGroupbox("ดีเลย์")
+
+local LoopDelaySlider = DelayBox:AddSlider("LoopDelay", {
+	Text = "ระยะห่างการวนรอบออโต้", Default = 2, Min = 0.5, Max = 10, Rounding = 1, Suffix = "วินาที",
+})
+LoopDelaySlider:OnChanged(function() State.LoopDelay = LoopDelaySlider.Value end)
+
+local PlaceDelaySlider = DelayBox:AddSlider("PlaceDelay", {
+	Text = "ดีเลย์หลังวางสปริงเกอร์", Default = 0.5, Min = 0.1, Max = 3, Rounding = 2, Suffix = "วินาที",
+})
+PlaceDelaySlider:OnChanged(function() State.PlaceDelay = PlaceDelaySlider.Value end)
+
+local WaterDelaySlider = DelayBox:AddSlider("WaterDelay", {
+	Text = "ดีเลย์หลังรดน้ำ", Default = 0.5, Min = 0.1, Max = 3, Rounding = 2, Suffix = "วินาที",
+})
+WaterDelaySlider:OnChanged(function() State.WaterDelay = WaterDelaySlider.Value end)
+
+local WaitAfterMoveSlider = DelayBox:AddSlider("WaitAfterMove", {
+	Text = "รอหลังเคลื่อนที่ถึง", Default = 0.3, Min = 0.1, Max = 2, Rounding = 2, Suffix = "วินาที",
+})
+WaitAfterMoveSlider:OnChanged(function() State.WaitAfterMove = WaitAfterMoveSlider.Value end)
+
+
+-- Right Tab: Gears and Action Triggering
+local Right = Tabs.Main:AddRightGroupbox("อุปกรณ์และการกระทำ")
+
+local sprinklerList = listSprinklerOptions()
+local canList = listWateringCanOptions()
+
+local SprinklerTypeDropdown = Right:AddDropdown("SprinklerType", {
+	Values = sprinklerList, Default = 1, Multi = false, Text = "ประเภทสปริงเกอร์",
+})
+SprinklerTypeDropdown:OnChanged(function() State.SprinklerName = SprinklerTypeDropdown.Value end)
+
+local WateringCanTypeDropdown = Right:AddDropdown("WateringCanType", {
+	Values = canList, Default = 1, Multi = false, Text = "ประเภทบัวรดน้ำ",
+})
+WateringCanTypeDropdown:OnChanged(function() State.WateringCanName = WateringCanTypeDropdown.Value end)
+
+Right:AddButton({
+	Text = "รีเฟรชรายการอุปกรณ์",
+	Func = function()
+		local s = listSprinklerOptions()
+		local w = listWateringCanOptions()
+		SprinklerTypeDropdown:SetValues(s)
+		WateringCanTypeDropdown:SetValues(w)
+		Library:Notify(string.format("สปริงเกอร์ %d · บัวรดน้ำ %d", #s - 1, #w - 1), 2)
+	end,
+})
+
+Right:AddDivider()
+
+local DoPlaceToggle = Right:AddToggle("DoPlace", { Text = "วางสปริงเกอร์", Default = true })
+DoPlaceToggle:OnChanged(function() State.DoPlace = DoPlaceToggle.Value end)
+
+local DoWaterToggle = Right:AddToggle("DoWater", { Text = "ใช้บัวรดน้ำ", Default = true })
+DoWaterToggle:OnChanged(function() State.DoWater = DoWaterToggle.Value end)
+
+local AutoFarmToggle = Right:AddToggle("AutoFarm", { Text = "ออโต้ฟาร์ม (เปิด/ปิด)", Default = false })
+AutoFarmToggle:OnChanged(function()
+	if AutoFarmToggle.Value then
+		State.FriendName = FriendPlayerDropdown.Value or State.FriendName
+		State.SprinklerName = SprinklerTypeDropdown.Value
+		State.WateringCanName = WateringCanTypeDropdown.Value
+		startAuto()
+	else
+		stopAuto()
+	end
+end)
+
+Right:AddButton({
+	Text = "บินไปยังเป้าหมาย",
+	Func = moveToTarget,
+})
+
+Right:AddButton({
+	Text = "วาง+รดน้ำครั้งเดียว (พร้อมบิน)",
+	Func = function()
+		State.FriendName = FriendPlayerDropdown.Value or State.FriendName
+		State.SprinklerName = SprinklerTypeDropdown.Value
+		State.WateringCanName = WateringCanTypeDropdown.Value
+		runOnce()
+	end,
+})
+
+-- Anti-Lag Setup Interface
+local ClearBox = Tabs.Clear:AddLeftGroupbox("ล้างโลก")
+local ClearOpts = Tabs.Clear:AddRightGroupbox("ตัวเลือก")
+
+local DoClearToggle = ClearBox:AddToggle("DoClear", { Text = "เปิดซ่อนต้นไม้เพื่อเพิ่ม FPS", Default = true })
+DoClearToggle:OnChanged(function() State.DoClear = DoClearToggle.Value end)
+
+ClearBox:AddButton({
+	Text = "ซ่อนต้นไม้ตอนนี้",
+	Func = function() clearTreesAndFruits("manual") end,
+})
+
+ClearOpts:AddLabel("ซ่อนเท่านั้น (ไม่ทำลาย)\nแปลงของตัวเองยังเห็น\nปิด FX (อนุภาค) เพื่อเพิ่ม FPS\nตรวจจับต้นไม้ใหม่ + ผู้เล่นเข้า", true)
+
+hookBoostFps()
+
+-- Global Configurations Settings panel
+local MenuGroup = Tabs["UI Settings"]:AddLeftGroupbox("เมนู")
+MenuGroup:AddButton({
+	Text = "ปิดสคริปต์",
+	Func = function()
+		stopAuto()
+		Library:Unload()
+	end,
+})
+
+MenuGroup:AddLabel("ปุ่มเปิดเมนู"):AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "ปุ่มเปิดเมนู" })
+Library.ToggleKeybind = Options.MenuKeybind
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({ "MenuKeybind" })
+ThemeManager:SetFolder("GAG2Auto")
+SaveManager:SetFolder("GAG2Auto/buyer")
+SaveManager:BuildConfigSection(Tabs["UI Settings"])
+ThemeManager:ApplyToTab(Tabs["UI Settings"])
+
+Library:SetWatermarkVisibility(true)
+Library:SetWatermark("GAG2 ออโต้ · Linoria")
+Library:Notify("โหลด GAG2 ออโต้แล้ว — เลือกเพื่อน + อุปกรณ์ แล้วเปิด AUTO", 5)
+
+----------------------------------------------------------------
+-- Global API Expose
+----------------------------------------------------------------
+local API = {
+	startAuto = startAuto,
+	stopAuto = stopAuto,
+	teleportToFriend = teleportToFriend,
+	spamTeleportToFriend = spamTeleportToFriend,
+	runOnce = runOnce,
+	clearTreesAndFruits = clearTreesAndFruits,
+	State = State,
+}
+
+pcall(function()
+	if getgenv then getgenv().GAG2Auto = API end
+end)
+
+return API

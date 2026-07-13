@@ -1,7 +1,7 @@
 getgenv().AutoFarmConfig = {
     TargetPlotID = 1,
-    StandPosition = Vector3.new(460.47, 145.35, -162.27),
-    ActionPosition = Vector3.new(460.47, 145.35, -162.27),
+    StandPosition = Vector3.new(510.1147766113281, 145.35540771484375, -99.25862121582031),
+    ActionPosition = Vector3.new(510.1147766113281, 145.35540771484375, -99.25862121582031),
     FlySpeed = 20, WaterInterval = 17
 }
 loadstring(game:HttpGet("https://github.com/kyutinz2006-cloud/ZenZyXHub/raw/refs/heads/main/AutoTools.lua"))()

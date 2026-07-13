@@ -1,0 +1,97 @@
+repeat task.wait() until game:IsLoaded()
+
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ตั้งค่า เปิด-ปิด ระบบต่างๆ
+getgenv().autoPressKey = true
+getgenv().autoHarvest = true
+getgenv().noclip = true
+getgenv().clearClientPlants = true 
+
+local stopAfterSeconds = 50
+
+-- ระบบนับเวลาเพื่อหยุดการทำงาน
+task.delay(stopAfterSeconds, function()
+    getgenv().autoPressKey = false
+    getgenv().autoHarvest = false
+    getgenv().noclip = false
+    getgenv().clearClientPlants = false
+    print("หยุดการทำงานของสคริปต์ทั้งหมดแล้ว (ครบ " .. stopAfterSeconds .. " วินาที)")
+end)
+
+-- ระบบ Noclip แบบเสถียร
+local noclipConnection
+noclipConnection = RunService.Stepped:Connect(function()
+    if getgenv().noclip and LocalPlayer.Character then
+        for _, part in pairs(LocalPlayer.Character:GetDescendants()) do
+            if part:IsA("BasePart") then
+                part.CanCollide = false
+            end
+        end
+    elseif not getgenv().noclip then
+        if noclipConnection then
+            noclipConnection:Disconnect()
+        end
+    end
+end)
+
+-- ระบบกดปุ่ม K อัตโนมัติ
+task.spawn(function()
+    while getgenv().autoPressKey do
+        task.wait(1)
+        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.K, false, game)
+        task.wait(0.1)
+        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.K, false, game)
+    end
+end)
+
+-- ระบบเก็บเกี่ยวอัตโนมัติ (แก้ Error หา Gardens ไม่เจอ)
+task.spawn(function()
+    -- รอให้ Remotes โหลดชัวร์ๆ ก่อน
+    local Remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
+    if not Remotes then return end
+    local HarvestEvent = Remotes:WaitForChild("HarvestCrop", 10)
+
+    while getgenv().autoHarvest do
+        -- ใช้ FindFirstChild เพื่อป้องกัน Error ถ้าโฟลเดอร์ Gardens ยังไม่มา
+        local gardensFolder = workspace:FindFirstChild("Gardens")
+        if gardensFolder then
+            for _, plot in pairs(gardensFolder:GetChildren()) do
+                local plantsFolder = plot:FindFirstChild("Plants")
+                if plantsFolder then
+                    for _, plant in pairs(plantsFolder:GetChildren()) do
+                        if plant:GetAttribute("IsMature") == true then
+                            HarvestEvent:FireServer(plant)
+                            task.wait(0.05) 
+                        end
+                    end
+                end
+            end
+        end
+        task.wait(0.5)
+    end
+end)
+
+-- ระบบลบต้นไม้ฝั่ง Client บังคับล้างข้อมูล (ตั้งไว้ทุก 10 วินาทีตามที่ขอ)
+task.spawn(function()
+    while getgenv().clearClientPlants do
+        task.wait(10) -- หน่วงเวลา 10 วินาที
+        
+        local gardensFolder = workspace:FindFirstChild("Gardens")
+        if gardensFolder then
+            for _, plot in pairs(gardensFolder:GetChildren()) do
+                local plantsFolder = plot:FindFirstChild("Plants")
+                if plantsFolder then
+                    -- สั่งเคลียร์ของข้างในโฟลเดอร์ Plants ทั้งหมด
+                    plantsFolder:ClearAllChildren()
+                    print("ล้างข้อมูลต้นไม้ใน " .. plot.Name .. " รอบ 10 วินาที เรียบร้อยแล้ว")
+                end
+            end
+        end
+    end
+end)

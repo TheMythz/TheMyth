@@ -1,6 +1,6 @@
 local _O1=game:GetService("Players");local _O2=_O1.LocalPlayer;local _O3=game:GetService("Workspace");local _O4=game:GetService("ReplicatedStorage");local _O5=game:GetService("TweenService");local _O6=game:GetService("VirtualInputManager");local _O7=game:GetService("Lighting");local _O8=game:GetService("RunService");local _O9=game:GetService("UserInputService");local _O10=game:GetService("HttpService")
 local _O11=getgenv().AutoFarmConfig;local _O12=os.time();local _O13=0
-_G.AutoFarmActive=true;_G.NoClipActive=false;_G.DeleteTextureActive=false;_G.DeleteTreeActive=false
+_G.AutoFarmActive=false;_G.NoClipActive=false;_G.DeleteTextureActive=false;_G.DeleteTreeActive=false
 _G.ZenFarmSession=os.time();local _O14=_G.ZenFarmSession
 local _O15="MYTH HUB";local _O16=_O2.Name;local _O17=_O15.."/".._O16.."_GFX.txt";local _O18=_O15.."/".._O16.."_Tree.txt"
 if makefolder then pcall(function() makefolder(_O15) end) end
